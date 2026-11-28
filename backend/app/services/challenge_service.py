@@ -1,21 +1,16 @@
 import json
 import re
 from app.rag.embedder import embed_query
-from app.rag.retriever import retrieve_chunks
+from app.rag.retriever import retrieve_chunks, sources_for_chunks
 from app.schemas.challenge_schema import ChallengeResponse
 from app.llm.groq_api import call_groq
+from fastapi import HTTPException
 
 ALLOWED_TOPICS = [
     "variables", "data-types", "functions", "scope", "closures",
     "hoisting", "this", "arrays-objects", "event-loop", "async"
 ]
 
-CHALLENGE_FALLBACK = ChallengeResponse(
-    question="What does the following JavaScript code output?",
-    code='console.log(typeof null);',
-    correctAnswer='object',
-    explanation='typeof null returns "object" due to a legacy bug in JavaScript.',
-)
 
 def build_challenge_prompt(context_chunks: list, topic: str) -> str:
     context_text = "\n".join([f"{i+1}. {c['text']}" for i, c in enumerate(context_chunks)])
@@ -39,7 +34,7 @@ STRICT RULES:
 - NO variations
 
 2. TOPIC DEPTH & REASONING
-- MUST deeply test the user's conceptual understanding of the topic.
+- Test the user's understanding with a clear beginner-friendly example.
 - MUST NOT test simple syntax.
 - MUST require reasoning to predict the output.
 - NEVER use trivial examples (e.g. DO NOT use `let a = "hello"; console.log(a);`).
@@ -47,8 +42,14 @@ STRICT RULES:
 
 3. CODE RULES
 - MUST include console.log(...)
-- MUST be 2–4 lines.
+- MUST be 2–6 lines.
+- Never use eval, with, catch-parameter shadowing, deprecated syntax, or other obscure legacy edge cases.
+- For variables, focus on reassignment, var hoisting, let block scope, or const bindings.
 - MUST be valid JavaScript.
+- Avoid output that varies by browser, Node.js, module mode or strict mode.
+- Use a complete function wrapper if behavior depends on local function scope.
+- For multiple console.log calls, put each output on a separate line in correctAnswer.
+- Do not put surrounding display quotes around a logged string unless the string actually contains those quotes.
 
 4. TOPIC ISOLATION
 - ONLY use {topic}
@@ -80,7 +81,7 @@ def build_challenge_retry_prompt(bad_output: str) -> str:
 """
 
 def call_llm(prompt: str) -> str:
-    return call_groq(prompt)
+    return call_groq(prompt, json_mode=True)
 
 def extract_json(raw: str) -> dict:
     cleaned = raw.strip()
@@ -112,11 +113,6 @@ def call_llm_with_retry(prompt: str, retry_builder) -> dict:
         raw_retry = call_llm(retry_prompt)
         return extract_json(raw_retry)
 
-def normalize_answer(ans: str) -> str:
-    if not isinstance(ans, str):
-        return str(ans)
-    return ans.strip().lower().replace('"', '').replace("'", "")
-
 def generate_challenge(topic: str) -> ChallengeResponse:
     if topic not in ALLOWED_TOPICS:
         topic = "variables"
@@ -125,21 +121,22 @@ def generate_challenge(topic: str) -> ChallengeResponse:
     chunks = retrieve_chunks(query_embedding, topic=topic)
 
     if not chunks:
-        return CHALLENGE_FALLBACK
+        raise HTTPException(status_code=503, detail="No documentation found for this topic.")
 
     prompt = build_challenge_prompt(chunks, topic)
 
     try:
         data = call_llm_with_retry(prompt, build_challenge_retry_prompt)
-    except:
-        return CHALLENGE_FALLBACK
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Challenge generation is temporarily unavailable. Please try again.") from exc
 
     try:
         return ChallengeResponse(
+            sources=sources_for_chunks(chunks, topic),
             question=data["question"],
             code=data["code"],
-            correctAnswer=normalize_answer(data["correctAnswer"]),
+            correctAnswer=str(data["correctAnswer"]).strip(),
             explanation=data["explanation"].strip(),
         )
-    except:
-        return CHALLENGE_FALLBACK
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="The generated challenge was invalid. Please try again.") from exc
